@@ -1698,6 +1698,7 @@
       currentLyricIndex:-1,
       searchInProgress:false,
       noMoreResults:false,
+      isLoadingTrack:false,
       lyricsAlt:false,
       muted:false
     };
@@ -1706,6 +1707,8 @@
 
     const dom = {};
     let audioLevel = 0;
+    let searchController = null;
+    let playbackController = null;
 
     function $(id){return document.getElementById(id);}
     function t(k){const lang=state.language;return (translations[lang]&&translations[lang][k])||translations.zh[k]||k;}
@@ -2016,7 +2019,7 @@
     // ===================== 各平台搜索 =====================
 
     // 网易云搜索：qijieya meting search
-    async function searchNetease(kw, page, num){
+    async function searchNetease(kw, page, num, signal){
       const requestLimit=Math.max(1,page||1)*Math.max(1,num||10);
       const url=`https://api.qijieya.cn/meting/?type=search&id=${encodeURIComponent(kw)}&limit=${encodeURIComponent(requestLimit)}&server=netease`;
       let added=0;
@@ -2032,8 +2035,9 @@
       }
 
       try{
-        const res=await fetch(url);
+        const res=await fetch(url,{signal});
         const json=await res.json();
+        if(signal?.aborted)return 0;
         if(!Array.isArray(json))return 0;
 
         json.forEach((it, idx)=>{
@@ -2066,12 +2070,12 @@
           added++;
         });
 
-      }catch(e){console.error('netease(qijieya meting)',e);}
+      }catch(e){if(!signal?.aborted)console.error('netease(qijieya meting)',e);}
       return added;
     }
 
     // QQ 搜索：使用 tang 的 QQ 音乐搜索 API（只拿列表，不拿 url）
-    async function searchQQ(kw, limit) {
+    async function searchQQ(kw, limit, signal) {
     // 新接口：返回直接是数组（或有些情况下可能包一层 data，下面做了兼容）
     const url =
         `https://tang.api.s01s.cn/music_open_api.php` +
@@ -2081,8 +2085,9 @@
     let added = 0;
 
     try {
-        const res = await fetch(url);
+        const res = await fetch(url, {signal});
         const json = await res.json();
+        if (signal?.aborted) return 0;
 
         // 兼容：既支持直接数组，也支持 { data: [...] } 这种包装
         const data = Array.isArray(json) ? json : (Array.isArray(json?.data) ? json.data : []);
@@ -2146,19 +2151,20 @@
         added++;
         });
     } catch (e) {
-        console.error('qq search (tang)', e);
+        if (!signal?.aborted) console.error('qq search (tang)', e);
     }
 
     return added;
     }
 
     // 酷我搜索：OIAPI
-    async function searchKuwo(kw, limit){
+    async function searchKuwo(kw, limit, signal){
       const url=`https://oiapi.net/api/Kuwo?msg=${encodeURIComponent(kw)}&page=1&limit=${encodeURIComponent(limit)}`;
       let added=0;
       try{
-        const res=await fetch(url);
+        const res=await fetch(url,{signal});
         const json=await res.json();
+        if(signal?.aborted)return 0;
         const data=Array.isArray(json?.data) ? json.data : [];
         if(!data.length) return 0;
 
@@ -2194,7 +2200,7 @@
           added++;
         });
       }catch(e){
-        console.error('kuwo search (OIAPI)',e);
+        if(!signal?.aborted)console.error('kuwo search (OIAPI)',e);
       }
       return added;
     }
@@ -2203,12 +2209,13 @@
     const JOOX_BR = 4;
 
     // JOOX 搜索
-    async function searchJoox(kw, limit){
+    async function searchJoox(kw, limit, signal){
       const url=`https://apicx.asia/api/joox_music?msg=${encodeURIComponent(kw)}&token=${encodeURIComponent(JOOX_TOKEN)}&br=${encodeURIComponent(JOOX_BR)}`;
       let added=0;
       try{
-        const res=await fetch(url);
+        const res=await fetch(url,{signal});
         const json=await res.json();
+        if(signal?.aborted)return 0;
         const songs=json && json.code===200 && json.data && Array.isArray(json.data.songs) ? json.data.songs : [];
         songs.slice(0, limit || songs.length).forEach((it, idx)=>{
           const songMid=it.songmid || '';
@@ -2243,7 +2250,7 @@
           added++;
         });
       }catch(e){
-        console.error('joox search',e);
+        if(!signal?.aborted)console.error('joox search',e);
       }
       return added;
     }
@@ -2251,9 +2258,18 @@
     // ===================== 聚合搜索 =====================
 
     async function searchAllSources(reset){
+      if(reset && searchController){
+        searchController.abort();
+        searchController=null;
+        state.searchInProgress=false;
+        dom.searchStatus.textContent=t('searchStatusIdle');
+      }
+      if(!reset && state.searchInProgress)return;
       if(!state.searchKeyword){showToast(t('toastNeedKeyword'));return;}
       const enabled=Object.keys(state.enabledSources).filter(k=>state.enabledSources[k]);
       if(!enabled.length){showToast(t('searchStatusNoSource'));return;}
+      const controller=new AbortController();
+      searchController=controller;
       state.searchInProgress=true;
       dom.searchStatus.textContent=t('searchStatusSearching');
 
@@ -2271,20 +2287,24 @@
       const tasks=[];
       for(const s of enabled){
         const limit=state.perSourceCurrentLimit[s]||state.perSourceLimit;
-        if(s==='netease')tasks.push(searchNetease(kw, state.perSourcePage.netease || 1, state.perSourceLimit));
-        if(s==='qq')tasks.push(searchQQ(kw,limit));
-        if(s==='kuwo')tasks.push(searchKuwo(kw,limit));
-        if(s==='joox')tasks.push(searchJoox(kw,limit));
+        if(s==='netease')tasks.push(searchNetease(kw, state.perSourcePage.netease || 1, state.perSourceLimit, controller.signal));
+        if(s==='qq')tasks.push(searchQQ(kw,limit,controller.signal));
+        if(s==='kuwo')tasks.push(searchKuwo(kw,limit,controller.signal));
+        if(s==='joox')tasks.push(searchJoox(kw,limit,controller.signal));
       }
       let added=0;
       try{
         const res=await Promise.all(tasks);
         added=res.reduce((a,b)=>a+(b||0),0);
       }catch(e){
+        if(searchController!==controller || controller.signal.aborted)return;
+        controller.abort();
         console.error(e);
         showToast(t('toastSearchError'));
       }
 
+      if(searchController!==controller)return;
+      searchController=null;
       state.searchInProgress=false;
       dom.searchStatus.textContent=t('searchStatusDone');
       dom.searchCount.textContent=state.searchResults.length.toString();
@@ -2302,7 +2322,7 @@
     // ===================== 各平台详情 =====================
 
     // 网易云详情：搜索结果已返回播放、封面、歌词接口，这里只补全缓存歌曲和歌词内容
-    async function fetchNeteaseDetails(track){
+    async function fetchNeteaseDetails(track, signal){
       if(track.songid){
         if(!track.audioUrl){
           track.audioUrl=`https://api.qijieya.cn/meting/?server=netease&type=url&id=${encodeURIComponent(track.songid)}`;
@@ -2320,7 +2340,7 @@
 
       if(!track.lrc && track.lrcUrl){
         try{
-          const lr=await fetch(track.lrcUrl);
+          const lr=await fetch(track.lrcUrl,{signal});
           const contentType=(lr.headers.get('content-type')||'').toLowerCase();
           if(contentType.includes('json')){
             const lj=await lr.json();
@@ -2337,7 +2357,7 @@
             track.lrc=await lr.text();
           }
         }catch(e){
-          console.warn('netease(qijieya meting) lyric fetch failed', e);
+          if(!signal?.aborted)console.warn('netease(qijieya meting) lyric fetch failed', e);
         }
       }
 
@@ -2345,7 +2365,7 @@
     }
 
     // QQ 详情：根据搜索时的关键词 + song_mid(mid) 拿 url + lrc（tang API）
-    async function fetchQQDetails(track) {
+    async function fetchQQDetails(track, signal) {
     // 优先用搜索时用过的关键词，保证和原始排序一致
     const msg =
         (track.qqSearchKey || track.keyword || '').trim() ||
@@ -2383,7 +2403,7 @@
     }
 
     try {
-        const res = await fetch(url);
+        const res = await fetch(url, {signal});
         const d = await res.json();
 
         // 基本校验：必须是对象且有 song_mid
@@ -2427,15 +2447,15 @@
 
         track.detailsLoaded = true;
     } catch (e) {
-        console.error('qq detail (tang)', e);
+        if(!signal?.aborted)console.error('qq detail (tang)', e);
         // 失败的话不要把 detailsLoaded 置 true，下次还有机会重试
     }
     }
 
-    async function fetchKuwoDetails(track){
+    async function fetchKuwoDetails(track, signal){
       const n=track.displayIndex || 1;
       const api=`https://oiapi.net/api/Kuwo?msg=${encodeURIComponent(track.keyword)}&n=${encodeURIComponent(n)}&br=1`;
-      const res=await fetch(api);
+      const res=await fetch(api,{signal});
       const j=await res.json();
       if(!j || !j.data || Array.isArray(j.data)) throw new Error('kuwo OIAPI detail failed');
 
@@ -2464,10 +2484,10 @@
       }
     }
 
-    async function fetchJooxDetails(track){
+    async function fetchJooxDetails(track, signal){
       const n=track.jooxIndex || track.displayIndex || 1;
       const url=`https://apicx.asia/api/joox_music?msg=${encodeURIComponent(track.keyword)}&n=${encodeURIComponent(n)}&token=${encodeURIComponent(JOOX_TOKEN)}&br=${encodeURIComponent(JOOX_BR)}`;
-      const res=await fetch(url);
+      const res=await fetch(url,{signal});
       const j=await res.json();
       if(!j || j.code!==200 || !j.data) throw new Error('joox detail failed');
 
@@ -2478,7 +2498,10 @@
         if(!u) return false;
 
         async function request(method, extraOptions){
+          if(signal?.aborted)return false;
           const controller=new AbortController();
+          const abort=()=>controller.abort();
+          signal?.addEventListener('abort',abort,{once:true});
           const timer=setTimeout(()=>controller.abort(),3000);
           try{
             const res=await fetch(u,Object.assign({
@@ -2490,6 +2513,7 @@
             return res && (res.ok || res.status===206 || (res.status>=200 && res.status<400));
           }finally{
             clearTimeout(timer);
+            signal?.removeEventListener('abort',abort);
           }
         }
 
@@ -2509,6 +2533,7 @@
       async function pickJooxPlayUrl(links){
         const order=['Atmos全景声','无损FLAC','Hi-Res无损','母带无损','OGG 320','MP3 320','AAC 192','OGG 192','MP3 128','AAC 96','AAC 48'];
         for(const name of order){
+          if(signal?.aborted)break;
           const u=links[name];
           if(!u)continue;
           if(!(await probeJooxAudioUrl(u)))continue;
@@ -2546,13 +2571,13 @@
       }
     }
 
-    async function ensureTrackDetails(track){
+    async function ensureTrackDetails(track, signal){
       if(track.detailsLoaded && track.audioUrl && (track.lrc || !track.lrcUrl)) return;
       dom.playerStatus.textContent=t('playerStatusLoading');
-      if(track.source==='netease') await fetchNeteaseDetails(track);
-      else if(track.source==='kuwo') await fetchKuwoDetails(track);
-      else if(track.source==='joox') await fetchJooxDetails(track);
-      else await fetchQQDetails(track);
+      if(track.source==='netease') await fetchNeteaseDetails(track,signal);
+      else if(track.source==='kuwo') await fetchKuwoDetails(track,signal);
+      else if(track.source==='joox') await fetchJooxDetails(track,signal);
+      else await fetchQQDetails(track,signal);
     }
 
     // ===================== 歌词处理 =====================
@@ -2641,6 +2666,15 @@
 
     async function playTrack(track,context){
       if(!track)return;
+      playbackController?.abort();
+      const controller=new AbortController();
+      playbackController=controller;
+      state.isLoadingTrack=true;
+      dom.audio.pause();
+      dom.audio.removeAttribute('src');
+      dom.audio.load();
+      state.isPlaying=false;
+      dom.playBtn.textContent='▶';
       state.currentTrack=track;
       state.playContext=context||state.playContext;
 
@@ -2688,24 +2722,35 @@
       updateMainFavButton();
 
       try{
-        await ensureTrackDetails(track);
+        // Details are resolved on a copy so a superseded request cannot mutate
+        // the selected track, even if the same track was selected twice.
+        const details={...track};
+        await ensureTrackDetails(details,controller.signal);
+        if(playbackController!==controller || controller.signal.aborted)return;
+        Object.assign(track,details);
         applyUI();
         state.lyricLines = track.lrc ? parseLRC(track.lrc) : [];
         renderLyrics();
         if(!track.audioUrl){showToast(t('toastPlayError'));dom.playerStatus.textContent=t('playerStatusIdle');return;}
         dom.audio.src=track.audioUrl;
         await dom.audio.play();
+        if(playbackController!==controller || controller.signal.aborted)return;
         state.isPlaying=true;
         dom.playBtn.textContent='⏸';
         dom.playerStatus.textContent=t('playerStatusPlaying');
       }catch(e){
+        if(playbackController!==controller || controller.signal.aborted)return;
         console.error(e);
         showToast(t('toastPlayError'));
         dom.playerStatus.textContent=t('playerStatusIdle');
+      }finally{
+        if(playbackController===controller){
+          playbackController=null;
+          state.isLoadingTrack=false;
+          renderMiniSearchList();
+          renderPlaylistList();
+        }
       }
-
-      renderMiniSearchList();
-      renderPlaylistList();
     }
 
     function getActiveList(){
@@ -2768,7 +2813,7 @@
     }
 
     function togglePlayPause(){
-      if(!dom.audio.src)return;
+      if(state.isLoadingTrack || !dom.audio.src)return;
       if(state.isPlaying)dom.audio.pause();
       else dom.audio.play().catch(e=>console.error(e));
     }
@@ -3039,6 +3084,7 @@
       return !state.searchInProgress && !state.noMoreResults;
     }
     function requestMoreResults(){
+      if(!canAutoLoadMore())return;
       const enabled=Object.keys(state.enabledSources).filter(k=>state.enabledSources[k]);
       if(!enabled.length)return;
 
@@ -3232,6 +3278,7 @@
       });
 
       dom.loadMoreBtn.addEventListener('click',()=>{
+        if(state.searchInProgress)return;
         const enabled=Object.keys(state.enabledSources).filter(k=>state.enabledSources[k]);
         if(!enabled.length){showToast(t('searchStatusNoSource'));return;}
 
@@ -3288,17 +3335,20 @@
         updateLyricsHighlight(cur);
       });
       dom.audio.addEventListener('play',()=>{
+        if(dom.audio.paused)return;
         state.isPlaying=true;
         dom.playBtn.textContent='⏸';
         dom.playerStatus.textContent=t('playerStatusPlaying');
       });
       dom.audio.addEventListener('pause',()=>{
+        if(!dom.audio.paused)return;
         state.isPlaying=false;
         dom.playBtn.textContent='▶';
-        dom.playerStatus.textContent=t('playerStatusPaused');
+        if(!state.isLoadingTrack)dom.playerStatus.textContent=t('playerStatusPaused');
         audioLevel = 0;
       });
       dom.audio.addEventListener('ended',()=>{
+        if(state.isLoadingTrack || !dom.audio.ended)return;
         audioLevel = 0;
         playNext('next');
       });
